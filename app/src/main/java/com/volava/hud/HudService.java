@@ -35,7 +35,9 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.ParcelUuid;
+import android.util.DisplayMetrics;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.LinearLayout;
@@ -61,7 +63,7 @@ public class HudService extends Service {
     private static final String[] HR_NAME_KEYWORDS = {
         "hrm", "hr", "heart", "polar", "garmin", "wahoo", "tickr",
         "coospo", "magene", "suunto", "scosche", "moofit", "xoss",
-        "igpsport", "kalenji", "geonaute", "decathlon", "myzone"
+        "igpsport", "kalenji", "geonaute", "decathlon", "myzone", "vlv"
     };
 
     // Calibration constants
@@ -75,7 +77,7 @@ public class HudService extends Service {
     private WindowManager.LayoutParams wmParams;
     private LinearLayout rootBar;
     private LinearLayout metricsContainer;
-    private TextView btnCollapse;
+    private TextView btnReset, btnCollapse;
 
     // Metric TextViews
     private TextView tvHrLabel, tvHrVal, tvHrPct;
@@ -179,43 +181,48 @@ public class HudService extends Service {
         rootBar = new LinearLayout(this);
         rootBar.setOrientation(LinearLayout.HORIZONTAL);
         rootBar.setGravity(Gravity.CENTER_VERTICAL);
-        rootBar.setPadding(16, 10, 16, 10);
+        rootBar.setPadding(dp(10), dp(6), dp(10), dp(6));
 
         GradientDrawable barBg = new GradientDrawable();
-        barBg.setColor(Color.parseColor("#D9141619"));
-        barBg.setCornerRadius(18);
-        barBg.setStroke(2, Color.parseColor("#33FFFFFF"));
+        barBg.setColor(Color.parseColor("#BF12151A"));
+        barBg.setCornerRadius(dp(16));
+        barBg.setStroke(dp(1), Color.parseColor("#33FFFFFF"));
         rootBar.setBackground(barBg);
 
         metricsContainer = new LinearLayout(this);
         metricsContainer.setOrientation(LinearLayout.HORIZONTAL);
         metricsContainer.setGravity(Gravity.CENTER_VERTICAL);
+        metricsContainer.setLayoutParams(wrapParams());
 
         // 1. Heart Rate Block
-        LinearLayout hrCol = makeColumn(115);
+        LinearLayout hrCol = makeColumn(92);
         tvHrLabel = makeLabel("HEART RATE");
         hrCol.addView(tvHrLabel);
         LinearLayout hrRow = new LinearLayout(this);
         hrRow.setOrientation(LinearLayout.HORIZONTAL);
         hrRow.setGravity(Gravity.BOTTOM);
+        hrRow.setLayoutParams(wrapParams());
         tvHrVal = makeBigValue("--");
         tvHrPct = makeSubText(" 0%");
         hrRow.addView(tvHrVal);
         hrRow.addView(tvHrPct);
         hrCol.addView(hrRow);
         hrZoneBar = new View(this);
-        LinearLayout.LayoutParams zbParams = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 6);
-        zbParams.topMargin = 4;
+        LinearLayout.LayoutParams zbParams = new LinearLayout.LayoutParams(dp(74), dp(4));
+        zbParams.topMargin = dp(3);
         hrZoneBar.setLayoutParams(zbParams);
-        hrZoneBar.setBackgroundColor(Color.parseColor("#9E9E9E"));
+        GradientDrawable zbBg = new GradientDrawable();
+        zbBg.setColor(Color.parseColor("#9E9E9E"));
+        zbBg.setCornerRadius(dp(2));
+        hrZoneBar.setBackground(zbBg);
         hrCol.addView(hrZoneBar);
         metricsContainer.addView(hrCol);
         metricsContainer.addView(makeDivider());
 
         // 2. Time / Calories / Distance Block
-        LinearLayout tripCol = makeColumn(130);
+        LinearLayout tripCol = makeColumn(90);
         tvTimeVal = makeLabel("00:00");
-        tvTimeVal.setTextColor(Color.parseColor("#B0BEC5"));
+        tvTimeVal.setTextColor(Color.parseColor("#CFD8DC"));
         tripCol.addView(tvTimeVal);
         tvCalVal = makeMedValue("0 kcal");
         tvDistVal = makeSubText("0.0 km");
@@ -225,42 +232,44 @@ public class HudService extends Service {
         metricsContainer.addView(makeDivider());
 
         // 3. Cadence & Speed Block
-        LinearLayout rpmCol = makeColumn(125);
+        LinearLayout rpmCol = makeColumn(108);
         LinearLayout rpmTop = new LinearLayout(this);
         rpmTop.setOrientation(LinearLayout.HORIZONTAL);
-        rpmTop.addView(makeLabel("CADENCE  "));
+        rpmTop.setLayoutParams(wrapParams());
+        rpmTop.addView(makeLabel("RPM  "));
         tvSpeedVal = makeLabel("0 km/h");
-        tvSpeedVal.setTextColor(Color.parseColor("#80CBC4"));
+        tvSpeedVal.setTextColor(Color.parseColor("#4DD0E1"));
         rpmTop.addView(tvSpeedVal);
         rpmCol.addView(rpmTop);
         tvRpmVal = makeBigValue("0");
-        tvRpmSub = makeSubText("MED 0 | MAX 0");
+        tvRpmSub = makeSubText("M 0 | X 0");
         rpmCol.addView(tvRpmVal);
         rpmCol.addView(tvRpmSub);
         metricsContainer.addView(rpmCol);
         metricsContainer.addView(makeDivider());
 
         // 4. Power & kJ Block
-        LinearLayout pwrCol = makeColumn(125);
+        LinearLayout pwrCol = makeColumn(108);
         LinearLayout pwrTop = new LinearLayout(this);
         pwrTop.setOrientation(LinearLayout.HORIZONTAL);
-        pwrTop.addView(makeLabel("POWER  "));
+        pwrTop.setLayoutParams(wrapParams());
+        pwrTop.addView(makeLabel("PWR  "));
         tvKjVal = makeLabel("0 kJ");
         tvKjVal.setTextColor(Color.parseColor("#FFD54F"));
         pwrTop.addView(tvKjVal);
         pwrCol.addView(pwrTop);
         tvWattsVal = makeBigValue("0 W");
-        tvWattsSub = makeSubText("MED 0 | MAX 0");
+        tvWattsSub = makeSubText("M 0 | X 0");
         pwrCol.addView(tvWattsVal);
         pwrCol.addView(tvWattsSub);
         metricsContainer.addView(pwrCol);
         metricsContainer.addView(makeDivider());
 
         // 5. Resistance Block
-        LinearLayout resCol = makeColumn(115);
-        resCol.addView(makeLabel("RESISTANCE"));
+        LinearLayout resCol = makeColumn(88);
+        resCol.addView(makeLabel("RESIST"));
         tvResVal = makeBigValue("0%");
-        tvResSub = makeSubText("MED 0 | MAX 0");
+        tvResSub = makeSubText("M 0 | X 0");
         resCol.addView(tvResVal);
         resCol.addView(tvResSub);
         metricsContainer.addView(resCol);
@@ -272,8 +281,9 @@ public class HudService extends Service {
         LinearLayout ctrlCol = new LinearLayout(this);
         ctrlCol.setOrientation(LinearLayout.HORIZONTAL);
         ctrlCol.setGravity(Gravity.CENTER_VERTICAL);
+        ctrlCol.setLayoutParams(wrapParams());
 
-        TextView btnReset = makeIconButton("↺", "#37474F");
+        btnReset = makeIconButton("↺", "#37474F");
         btnReset.setOnClickListener(v -> resetSession());
         ctrlCol.addView(btnReset);
 
@@ -298,28 +308,59 @@ public class HudService extends Service {
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
                 PixelFormat.TRANSLUCENT);
 
-        wmParams.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
-        wmParams.y = 14;
+        DisplayMetrics dm = getResources().getDisplayMetrics();
+        wmParams.gravity = Gravity.TOP | Gravity.START;
+        wmParams.x = dp(16);
+        wmParams.y = Math.max(dp(20), dm.heightPixels - dp(105));
+
+        // Drag the entire bar by touching anywhere on the metrics area
+        metricsContainer.setOnTouchListener(new View.OnTouchListener() {
+            private int initialX, initialY;
+            private float initialTouchX, initialTouchY;
+            @Override
+            public boolean onTouch(View v, MotionEvent event) {
+                switch (event.getAction()) {
+                    case MotionEvent.ACTION_DOWN:
+                        initialX = wmParams.x;
+                        initialY = wmParams.y;
+                        initialTouchX = event.getRawX();
+                        initialTouchY = event.getRawY();
+                        return true;
+                    case MotionEvent.ACTION_MOVE:
+                        wmParams.x = initialX + (int) (event.getRawX() - initialTouchX);
+                        wmParams.y = initialY + (int) (event.getRawY() - initialTouchY);
+                        wm.updateViewLayout(rootBar, wmParams);
+                        return true;
+                }
+                return false;
+            }
+        });
 
         wm.addView(rootBar, wmParams);
         updateHudText();
     }
 
-    private LinearLayout makeColumn(int minWidthDp) {
+    private LinearLayout.LayoutParams wrapParams() {
+        return new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+    }
+
+    private LinearLayout makeColumn(int widthDp) {
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
-        col.setPadding(10, 2, 10, 2);
-        col.setMinimumWidth(dp(minWidthDp));
+        col.setPadding(dp(6), dp(2), dp(6), dp(2));
+        col.setLayoutParams(new LinearLayout.LayoutParams(dp(widthDp), LinearLayout.LayoutParams.WRAP_CONTENT));
         return col;
     }
 
     private View makeDivider() {
         View v = new View(this);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(2, dp(48));
-        lp.leftMargin = 6;
-        lp.rightMargin = 6;
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(1), dp(38));
+        lp.leftMargin = dp(4);
+        lp.rightMargin = dp(4);
         v.setLayoutParams(lp);
-        v.setBackgroundColor(Color.parseColor("#33FFFFFF"));
+        v.setBackgroundColor(Color.parseColor("#2AFFFFFF"));
         return v;
     }
 
@@ -327,8 +368,10 @@ public class HudService extends Service {
         TextView tv = new TextView(this);
         tv.setText(text);
         tv.setTextColor(Color.parseColor("#90A4AE"));
-        tv.setTextSize(11);
+        tv.setTextSize(9);
+        tv.setSingleLine(true);
         tv.setTypeface(null, Typeface.BOLD);
+        tv.setLayoutParams(wrapParams());
         return tv;
     }
 
@@ -336,8 +379,10 @@ public class HudService extends Service {
         TextView tv = new TextView(this);
         tv.setText(text);
         tv.setTextColor(Color.WHITE);
-        tv.setTextSize(24);
+        tv.setTextSize(20);
+        tv.setSingleLine(true);
         tv.setTypeface(null, Typeface.BOLD);
+        tv.setLayoutParams(wrapParams());
         return tv;
     }
 
@@ -345,8 +390,10 @@ public class HudService extends Service {
         TextView tv = new TextView(this);
         tv.setText(text);
         tv.setTextColor(Color.WHITE);
-        tv.setTextSize(18);
+        tv.setTextSize(15);
+        tv.setSingleLine(true);
         tv.setTypeface(null, Typeface.BOLD);
+        tv.setLayoutParams(wrapParams());
         return tv;
     }
 
@@ -354,7 +401,9 @@ public class HudService extends Service {
         TextView tv = new TextView(this);
         tv.setText(text);
         tv.setTextColor(Color.parseColor("#B0BEC5"));
-        tv.setTextSize(11);
+        tv.setTextSize(10);
+        tv.setSingleLine(true);
+        tv.setLayoutParams(wrapParams());
         return tv;
     }
 
@@ -362,17 +411,17 @@ public class HudService extends Service {
         TextView btn = new TextView(this);
         btn.setText(symbol);
         btn.setTextColor(Color.WHITE);
-        btn.setTextSize(20);
+        btn.setTextSize(16);
         btn.setGravity(Gravity.CENTER);
         btn.setTypeface(null, Typeface.BOLD);
 
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(Color.parseColor(bgHex));
-        bg.setCornerRadius(14);
+        bg.setCornerRadius(dp(10));
         btn.setBackground(bg);
 
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(44), dp(44));
-        lp.leftMargin = 8;
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(36), dp(36));
+        lp.leftMargin = dp(6);
         btn.setLayoutParams(lp);
         return btn;
     }
@@ -407,11 +456,8 @@ public class HudService extends Service {
     private void toggleCollapse() {
         collapsed = !collapsed;
         metricsContainer.setVisibility(collapsed ? View.GONE : View.VISIBLE);
+        btnReset.setVisibility(collapsed ? View.GONE : View.VISIBLE);
         btnCollapse.setText(collapsed ? "▲" : "▼");
-        wmParams.gravity = collapsed
-                ? (Gravity.BOTTOM | Gravity.END)
-                : (Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-        wmParams.x = collapsed ? 16 : 0;
         wm.updateViewLayout(rootBar, wmParams);
     }
 
@@ -421,6 +467,13 @@ public class HudService extends Service {
         if (hrPct < 80) return Color.parseColor("#66BB6A"); // Zone 3 - Green
         if (hrPct < 90) return Color.parseColor("#FFCA28"); // Zone 4 - Amber
         return Color.parseColor("#EF5350");                 // Zone 5 - Red
+    }
+
+    private void setZoneBarColor(int color) {
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(color);
+        bg.setCornerRadius(dp(2));
+        hrZoneBar.setBackground(bg);
     }
 
     private void updateHudText() {
@@ -433,11 +486,11 @@ public class HudService extends Service {
                 int hrPct = Math.min(100, (int) Math.round((bpm * 100.0) / MAX_HR));
                 tvHrVal.setText(String.valueOf(bpm));
                 tvHrPct.setText(String.format(Locale.US, " %d%%", hrPct));
-                hrZoneBar.setBackgroundColor(getHrZoneColor(hrPct));
+                setZoneBarColor(getHrZoneColor(hrPct));
             } else {
                 tvHrVal.setText("--");
                 tvHrPct.setText(" 0%");
-                hrZoneBar.setBackgroundColor(Color.parseColor("#9E9E9E"));
+                setZoneBarColor(Color.parseColor("#9E9E9E"));
             }
 
             // Timer / Calories / Distance
@@ -459,14 +512,14 @@ public class HudService extends Service {
             } else {
                 tvRpmVal.setText(String.valueOf(rpm));
                 tvSpeedVal.setText(String.format(Locale.US, "%.0f km/h", speedKmh));
-                tvRpmSub.setText(String.format(Locale.US, "MED %d | MAX %d", medRpm, maxRpm));
+                tvRpmSub.setText(String.format(Locale.US, "M %d | X %d", medRpm, maxRpm));
 
                 tvWattsVal.setText(String.format(Locale.US, "%d W", watts));
                 tvKjVal.setText(String.format(Locale.US, "%.0f kJ", totalKj));
-                tvWattsSub.setText(String.format(Locale.US, "MED %d | MAX %d", medWatts, maxWatts));
+                tvWattsSub.setText(String.format(Locale.US, "M %d | X %d", medWatts, maxWatts));
 
                 tvResVal.setText(String.format(Locale.US, "%d%%", resPct));
-                tvResSub.setText(String.format(Locale.US, "MED %d | MAX %d", medRes, maxRes));
+                tvResSub.setText(String.format(Locale.US, "M %d | X %d", medRes, maxRes));
             }
         });
     }
