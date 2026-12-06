@@ -99,6 +99,7 @@ public class HudService extends Service {
     private volatile int rpm = 0;
     private volatile int resPct = 0;
     private volatile int bpm = 0;
+    private volatile int lastRawBpm = 0;
     private volatile String hrDeviceName = "";
 
     // Session accumulators
@@ -194,8 +195,9 @@ public class HudService extends Service {
         metricsContainer.setGravity(Gravity.CENTER_VERTICAL);
         metricsContainer.setLayoutParams(wrapParams());
 
-        // 1. Heart Rate Block
-        LinearLayout hrCol = makeColumn(92);
+        // 1. Heart Rate Block (tap to force BLE rescan)
+        LinearLayout hrCol = makeColumn(90);
+        hrCol.setOnClickListener(v -> restartBleScan());
         tvHrLabel = makeLabel("HEART RATE");
         hrCol.addView(tvHrLabel);
         LinearLayout hrRow = new LinearLayout(this);
@@ -208,7 +210,7 @@ public class HudService extends Service {
         hrRow.addView(tvHrPct);
         hrCol.addView(hrRow);
         hrZoneBar = new View(this);
-        LinearLayout.LayoutParams zbParams = new LinearLayout.LayoutParams(dp(74), dp(4));
+        LinearLayout.LayoutParams zbParams = new LinearLayout.LayoutParams(dp(72), dp(4));
         zbParams.topMargin = dp(3);
         hrZoneBar.setLayoutParams(zbParams);
         GradientDrawable zbBg = new GradientDrawable();
@@ -220,7 +222,7 @@ public class HudService extends Service {
         metricsContainer.addView(makeDivider());
 
         // 2. Time / Calories / Distance Block
-        LinearLayout tripCol = makeColumn(90);
+        LinearLayout tripCol = makeColumn(88);
         tvTimeVal = makeLabel("00:00");
         tvTimeVal.setTextColor(Color.parseColor("#CFD8DC"));
         tripCol.addView(tvTimeVal);
@@ -232,7 +234,7 @@ public class HudService extends Service {
         metricsContainer.addView(makeDivider());
 
         // 3. Cadence & Speed Block
-        LinearLayout rpmCol = makeColumn(108);
+        LinearLayout rpmCol = makeColumn(104);
         LinearLayout rpmTop = new LinearLayout(this);
         rpmTop.setOrientation(LinearLayout.HORIZONTAL);
         rpmTop.setLayoutParams(wrapParams());
@@ -249,7 +251,7 @@ public class HudService extends Service {
         metricsContainer.addView(makeDivider());
 
         // 4. Power & kJ Block
-        LinearLayout pwrCol = makeColumn(108);
+        LinearLayout pwrCol = makeColumn(104);
         LinearLayout pwrTop = new LinearLayout(this);
         pwrTop.setOrientation(LinearLayout.HORIZONTAL);
         pwrTop.setLayoutParams(wrapParams());
@@ -266,7 +268,7 @@ public class HudService extends Service {
         metricsContainer.addView(makeDivider());
 
         // 5. Resistance Block
-        LinearLayout resCol = makeColumn(88);
+        LinearLayout resCol = makeColumn(86);
         resCol.addView(makeLabel("RESIST"));
         tvResVal = makeBigValue("0%");
         tvResSub = makeSubText("M 0 | X 0");
@@ -283,15 +285,15 @@ public class HudService extends Service {
         ctrlCol.setGravity(Gravity.CENTER_VERTICAL);
         ctrlCol.setLayoutParams(wrapParams());
 
-        btnReset = makeIconButton("↺", "#37474F");
+        btnReset = makeActionButton("RST", "#37474F", dp(46));
         btnReset.setOnClickListener(v -> resetSession());
         ctrlCol.addView(btnReset);
 
-        TextView btnHome = makeIconButton("⌂", "#1565C0");
+        TextView btnHome = makeActionButton("⌂", "#1565C0", dp(34));
         btnHome.setOnClickListener(v -> goHome());
         ctrlCol.addView(btnHome);
 
-        btnCollapse = makeIconButton("▼", "#263238");
+        btnCollapse = makeActionButton("▼", "#263238", dp(34));
         btnCollapse.setOnClickListener(v -> toggleCollapse());
         ctrlCol.addView(btnCollapse);
 
@@ -313,7 +315,6 @@ public class HudService extends Service {
         wmParams.x = dp(16);
         wmParams.y = Math.max(dp(20), dm.heightPixels - dp(105));
 
-        // Drag the entire bar by touching anywhere on the metrics area
         metricsContainer.setOnTouchListener(new View.OnTouchListener() {
             private int initialX, initialY;
             private float initialTouchX, initialTouchY;
@@ -407,12 +408,13 @@ public class HudService extends Service {
         return tv;
     }
 
-    private TextView makeIconButton(String symbol, String bgHex) {
+    private TextView makeActionButton(String symbol, String bgHex, int widthPx) {
         TextView btn = new TextView(this);
         btn.setText(symbol);
         btn.setTextColor(Color.WHITE);
-        btn.setTextSize(16);
+        btn.setTextSize(symbol.length() > 1 ? 11 : 16);
         btn.setGravity(Gravity.CENTER);
+        btn.setSingleLine(true);
         btn.setTypeface(null, Typeface.BOLD);
 
         GradientDrawable bg = new GradientDrawable();
@@ -420,8 +422,8 @@ public class HudService extends Service {
         bg.setCornerRadius(dp(10));
         btn.setBackground(bg);
 
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(36), dp(36));
-        lp.leftMargin = dp(6);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(widthPx, dp(34));
+        lp.leftMargin = dp(5);
         btn.setLayoutParams(lp);
         return btn;
     }
@@ -443,7 +445,24 @@ public class HudService extends Service {
         maxWatts = 0;
         maxRes = 0;
         updateHudText();
-        showToast("Session reset");
+        showToast("Session counters reset");
+    }
+
+    private void restartBleScan() {
+        try {
+            if (bleScanner != null) bleScanner.stopScan(scanCallback);
+            if (bluetoothGatt != null) {
+                bluetoothGatt.close();
+                bluetoothGatt = null;
+            }
+        } catch (SecurityException ignored) {}
+        bpm = 0;
+        lastRawBpm = 0;
+        hrDeviceName = "";
+        bleConnecting = false;
+        showToast("Scanning for HR strap...");
+        updateHudText();
+        initBleHeartRate();
     }
 
     private void goHome() {
@@ -462,11 +481,11 @@ public class HudService extends Service {
     }
 
     private int getHrZoneColor(int hrPct) {
-        if (hrPct < 60) return Color.parseColor("#9E9E9E"); // Zone 1 - Gray
-        if (hrPct < 70) return Color.parseColor("#42A5F5"); // Zone 2 - Blue
-        if (hrPct < 80) return Color.parseColor("#66BB6A"); // Zone 3 - Green
-        if (hrPct < 90) return Color.parseColor("#FFCA28"); // Zone 4 - Amber
-        return Color.parseColor("#EF5350");                 // Zone 5 - Red
+        if (hrPct < 60) return Color.parseColor("#9E9E9E");
+        if (hrPct < 70) return Color.parseColor("#42A5F5");
+        if (hrPct < 80) return Color.parseColor("#66BB6A");
+        if (hrPct < 90) return Color.parseColor("#FFCA28");
+        return Color.parseColor("#EF5350");
     }
 
     private void setZoneBarColor(int color) {
@@ -480,7 +499,6 @@ public class HudService extends Service {
         uiHandler.post(() -> {
             if (rootBar == null) return;
 
-            // Heart Rate Header & Values
             tvHrLabel.setText(hrDeviceName.isEmpty() ? "HEART RATE" : ("HR: " + hrDeviceName));
             if (bpm > 0) {
                 int hrPct = Math.min(100, (int) Math.round((bpm * 100.0) / MAX_HR));
@@ -493,14 +511,12 @@ public class HudService extends Service {
                 setZoneBarColor(Color.parseColor("#9E9E9E"));
             }
 
-            // Timer / Calories / Distance
             int mins = activeSeconds / 60;
             int secs = activeSeconds % 60;
             tvTimeVal.setText(String.format(Locale.US, "%02d:%02d", mins, secs));
             tvCalVal.setText(String.format(Locale.US, "%d kcal", (int) Math.round(totalKj)));
             tvDistVal.setText(String.format(Locale.US, "%.1f km", distanceKm));
 
-            // Averages
             int medRpm = (activeSeconds > 0) ? (int) (sumRpm / activeSeconds) : 0;
             int medWatts = (activeSeconds > 0) ? (int) (sumWatts / activeSeconds) : 0;
             int medRes = (activeSeconds > 0) ? (int) (sumRes / activeSeconds) : 0;
@@ -691,6 +707,7 @@ public class HudService extends Service {
                     gatt.discoverServices();
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                     bpm = 0;
+                    lastRawBpm = 0;
                     hrDeviceName = "";
                     bleConnecting = false;
                     updateHudText();
@@ -726,7 +743,15 @@ public class HudService extends Service {
             byte[] data = ch.getValue();
             if (data == null || data.length < 2) return;
             boolean is16Bit = (data[0] & 0x01) != 0;
-            bpm = is16Bit ? ((data[1] & 0xFF) | ((data[2] & 0xFF) << 8)) : (data[1] & 0xFF);
+            int raw = is16Bit ? ((data[1] & 0xFF) | ((data[2] & 0xFF) << 8)) : (data[1] & 0xFF);
+            if (raw < 30 || raw > 230) return;
+
+            if (lastRawBpm > 0) {
+                bpm = Math.round((lastRawBpm + raw) / 2.0f);
+            } else {
+                bpm = raw;
+            }
+            lastRawBpm = raw;
             updateHudText();
         }
     };
