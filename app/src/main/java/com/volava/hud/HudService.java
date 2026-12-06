@@ -1,4 +1,4 @@
-﻿package com.volava.hud;
+package com.volava.hud;
 
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -16,7 +16,7 @@ import android.bluetooth.BluetoothManager;
 import android.bluetooth.BluetoothProfile;
 import android.bluetooth.le.BluetoothLeScanner;
 import android.bluetooth.le.ScanCallback;
-import android.bluetooth.le.ScanFilter;
+import android.bluetooth.le.ScanRecord;
 import android.bluetooth.le.ScanResult;
 import android.bluetooth.le.ScanSettings;
 import android.content.BroadcastReceiver;
@@ -25,6 +25,7 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
+import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.hardware.usb.UsbDevice;
 import android.hardware.usb.UsbDeviceConnection;
@@ -35,18 +36,19 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.os.ParcelUuid;
 import android.view.Gravity;
-import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
+import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import com.hoho.android.usbserial.driver.UsbSerialDriver;
 import com.hoho.android.usbserial.driver.UsbSerialPort;
 import com.hoho.android.usbserial.driver.UsbSerialProber;
 
 import java.util.ArrayDeque;
-import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Queue;
 import java.util.UUID;
 
@@ -56,26 +58,83 @@ public class HudService extends Service {
     private static final UUID HR_CHAR = UUID.fromString("00002a37-0000-1000-8000-00805f9b34fb");
     private static final UUID CCCD = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
 
+    private static final String[] HR_NAME_KEYWORDS = {
+        "hrm", "hr", "heart", "polar", "garmin", "wahoo", "tickr",
+        "coospo", "magene", "suunto", "scosche", "moofit", "xoss",
+        "igpsport", "kalenji", "geonaute", "decathlon", "myzone"
+    };
+
+    // Calibration constants
     private static final double ADC_AT_0_PCT = 1820.0;
     private static final double ADC_AT_100_PCT = 580.0;
     private static final double POWER_SCALE = 1.0;
+    private static final int MAX_HR = 165;
     private static final int SMOOTH_SIZE = 8;
 
     private WindowManager wm;
-    private TextView hudView;
+    private WindowManager.LayoutParams wmParams;
+    private LinearLayout rootBar;
+    private LinearLayout metricsContainer;
+    private TextView btnCollapse;
+
+    // Metric TextViews
+    private TextView tvHrLabel, tvHrVal, tvHrPct;
+    private View hrZoneBar;
+    private TextView tvTimeVal, tvCalVal, tvDistVal;
+    private TextView tvRpmVal, tvRpmSub, tvSpeedVal;
+    private TextView tvWattsVal, tvWattsSub, tvKjVal;
+    private TextView tvResVal, tvResSub;
+
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
 
     private volatile boolean running = true;
+    private volatile boolean usbConnected = false;
+    private volatile boolean bleConnecting = false;
+    private boolean collapsed = false;
+
+    // Live telemetry
     private volatile int watts = 0;
     private volatile int rpm = 0;
     private volatile int resPct = 0;
     private volatile int bpm = 0;
-    private volatile boolean usbConnected = false;
+    private volatile String hrDeviceName = "";
+
+    // Session accumulators
+    private int activeSeconds = 0;
+    private double totalKj = 0.0;
+    private double distanceKm = 0.0;
+    private double speedKmh = 0.0;
+    private long sumRpm = 0, sumWatts = 0, sumRes = 0;
+    private int maxRpm = 0, maxWatts = 0, maxRes = 0;
 
     private final Queue<Integer> adcQueue = new ArrayDeque<>();
     private UsbSerialPort serialPort;
     private BluetoothLeScanner bleScanner;
     private BluetoothGatt bluetoothGatt;
+
+    private final Runnable sessionTicker = new Runnable() {
+        @Override
+        public void run() {
+            if (!running) return;
+            if (rpm > 0) {
+                activeSeconds++;
+                sumRpm += rpm;
+                sumWatts += watts;
+                sumRes += resPct;
+                if (rpm > maxRpm) maxRpm = rpm;
+                if (watts > maxWatts) maxWatts = watts;
+                if (resPct > maxRes) maxRes = resPct;
+
+                totalKj += watts / 1000.0;
+                speedKmh = (watts > 0) ? Math.min(60.0, 12.0 + Math.pow(watts, 0.45) * 2.1) : 0.0;
+                distanceKm += speedKmh / 3600.0;
+            } else {
+                speedKmh = 0.0;
+            }
+            updateHudText();
+            uiHandler.postDelayed(this, 1000);
+        }
+    };
 
     private final BroadcastReceiver usbReceiver = new BroadcastReceiver() {
         @Override
@@ -96,6 +155,7 @@ public class HudService extends Service {
         registerReceiver(usbReceiver, new IntentFilter(ACTION_USB_PERM));
         initUsb();
         initBleHeartRate();
+        uiHandler.postDelayed(sessionTicker, 1000);
     }
 
     private void startForegroundNotification() {
@@ -115,68 +175,304 @@ public class HudService extends Service {
 
     private void createOverlay() {
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
-        hudView = new TextView(this);
-        hudView.setTextColor(Color.WHITE);
-        hudView.setTextSize(22);
-        hudView.setPadding(28, 16, 28, 16);
 
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(Color.parseColor("#CC111111"));
-        bg.setCornerRadius(24);
-        bg.setStroke(2, Color.parseColor("#44FFFFFF"));
-        hudView.setBackground(bg);
-        updateHudText();
+        rootBar = new LinearLayout(this);
+        rootBar.setOrientation(LinearLayout.HORIZONTAL);
+        rootBar.setGravity(Gravity.CENTER_VERTICAL);
+        rootBar.setPadding(16, 10, 16, 10);
+
+        GradientDrawable barBg = new GradientDrawable();
+        barBg.setColor(Color.parseColor("#D9141619"));
+        barBg.setCornerRadius(18);
+        barBg.setStroke(2, Color.parseColor("#33FFFFFF"));
+        rootBar.setBackground(barBg);
+
+        metricsContainer = new LinearLayout(this);
+        metricsContainer.setOrientation(LinearLayout.HORIZONTAL);
+        metricsContainer.setGravity(Gravity.CENTER_VERTICAL);
+
+        // 1. Heart Rate Block
+        LinearLayout hrCol = makeColumn(115);
+        tvHrLabel = makeLabel("HEART RATE");
+        hrCol.addView(tvHrLabel);
+        LinearLayout hrRow = new LinearLayout(this);
+        hrRow.setOrientation(LinearLayout.HORIZONTAL);
+        hrRow.setGravity(Gravity.BOTTOM);
+        tvHrVal = makeBigValue("--");
+        tvHrPct = makeSubText(" 0%");
+        hrRow.addView(tvHrVal);
+        hrRow.addView(tvHrPct);
+        hrCol.addView(hrRow);
+        hrZoneBar = new View(this);
+        LinearLayout.LayoutParams zbParams = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 6);
+        zbParams.topMargin = 4;
+        hrZoneBar.setLayoutParams(zbParams);
+        hrZoneBar.setBackgroundColor(Color.parseColor("#9E9E9E"));
+        hrCol.addView(hrZoneBar);
+        metricsContainer.addView(hrCol);
+        metricsContainer.addView(makeDivider());
+
+        // 2. Time / Calories / Distance Block
+        LinearLayout tripCol = makeColumn(130);
+        tvTimeVal = makeLabel("00:00");
+        tvTimeVal.setTextColor(Color.parseColor("#B0BEC5"));
+        tripCol.addView(tvTimeVal);
+        tvCalVal = makeMedValue("0 kcal");
+        tvDistVal = makeSubText("0.0 km");
+        tripCol.addView(tvCalVal);
+        tripCol.addView(tvDistVal);
+        metricsContainer.addView(tripCol);
+        metricsContainer.addView(makeDivider());
+
+        // 3. Cadence & Speed Block
+        LinearLayout rpmCol = makeColumn(125);
+        LinearLayout rpmTop = new LinearLayout(this);
+        rpmTop.setOrientation(LinearLayout.HORIZONTAL);
+        rpmTop.addView(makeLabel("CADENCE  "));
+        tvSpeedVal = makeLabel("0 km/h");
+        tvSpeedVal.setTextColor(Color.parseColor("#80CBC4"));
+        rpmTop.addView(tvSpeedVal);
+        rpmCol.addView(rpmTop);
+        tvRpmVal = makeBigValue("0");
+        tvRpmSub = makeSubText("MED 0 | MAX 0");
+        rpmCol.addView(tvRpmVal);
+        rpmCol.addView(tvRpmSub);
+        metricsContainer.addView(rpmCol);
+        metricsContainer.addView(makeDivider());
+
+        // 4. Power & kJ Block
+        LinearLayout pwrCol = makeColumn(125);
+        LinearLayout pwrTop = new LinearLayout(this);
+        pwrTop.setOrientation(LinearLayout.HORIZONTAL);
+        pwrTop.addView(makeLabel("POWER  "));
+        tvKjVal = makeLabel("0 kJ");
+        tvKjVal.setTextColor(Color.parseColor("#FFD54F"));
+        pwrTop.addView(tvKjVal);
+        pwrCol.addView(pwrTop);
+        tvWattsVal = makeBigValue("0 W");
+        tvWattsSub = makeSubText("MED 0 | MAX 0");
+        pwrCol.addView(tvWattsVal);
+        pwrCol.addView(tvWattsSub);
+        metricsContainer.addView(pwrCol);
+        metricsContainer.addView(makeDivider());
+
+        // 5. Resistance Block
+        LinearLayout resCol = makeColumn(115);
+        resCol.addView(makeLabel("RESISTANCE"));
+        tvResVal = makeBigValue("0%");
+        tvResSub = makeSubText("MED 0 | MAX 0");
+        resCol.addView(tvResVal);
+        resCol.addView(tvResSub);
+        metricsContainer.addView(resCol);
+        metricsContainer.addView(makeDivider());
+
+        rootBar.addView(metricsContainer);
+
+        // 6. Control Buttons (Reset, Home, Collapse)
+        LinearLayout ctrlCol = new LinearLayout(this);
+        ctrlCol.setOrientation(LinearLayout.HORIZONTAL);
+        ctrlCol.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView btnReset = makeIconButton("↺", "#37474F");
+        btnReset.setOnClickListener(v -> resetSession());
+        ctrlCol.addView(btnReset);
+
+        TextView btnHome = makeIconButton("⌂", "#1565C0");
+        btnHome.setOnClickListener(v -> goHome());
+        ctrlCol.addView(btnHome);
+
+        btnCollapse = makeIconButton("▼", "#263238");
+        btnCollapse.setOnClickListener(v -> toggleCollapse());
+        ctrlCol.addView(btnCollapse);
+
+        rootBar.addView(ctrlCol);
 
         int type = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
                 ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
                 : WindowManager.LayoutParams.TYPE_PHONE;
 
-        final WindowManager.LayoutParams params = new WindowManager.LayoutParams(
+        wmParams = new WindowManager.LayoutParams(
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 type,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
                 PixelFormat.TRANSLUCENT);
 
-        params.gravity = Gravity.TOP | Gravity.START;
-        params.x = 40;
-        params.y = 40;
+        wmParams.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+        wmParams.y = 14;
 
-        hudView.setOnTouchListener(new View.OnTouchListener() {
-            private int initialX, initialY;
-            private float initialTouchX, initialTouchY;
-            @Override
-            public boolean onTouch(View v, MotionEvent event) {
-                switch (event.getAction()) {
-                    case MotionEvent.ACTION_DOWN:
-                        initialX = params.x;
-                        initialY = params.y;
-                        initialTouchX = event.getRawX();
-                        initialTouchY = event.getRawY();
-                        return true;
-                    case MotionEvent.ACTION_MOVE:
-                        params.x = initialX + (int) (event.getRawX() - initialTouchX);
-                        params.y = initialY + (int) (event.getRawY() - initialTouchY);
-                        wm.updateViewLayout(hudView, params);
-                        return true;
-                }
-                return false;
-            }
-        });
+        wm.addView(rootBar, wmParams);
+        updateHudText();
+    }
 
-        wm.addView(hudView, params);
+    private LinearLayout makeColumn(int minWidthDp) {
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(10, 2, 10, 2);
+        col.setMinimumWidth(dp(minWidthDp));
+        return col;
+    }
+
+    private View makeDivider() {
+        View v = new View(this);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(2, dp(48));
+        lp.leftMargin = 6;
+        lp.rightMargin = 6;
+        v.setLayoutParams(lp);
+        v.setBackgroundColor(Color.parseColor("#33FFFFFF"));
+        return v;
+    }
+
+    private TextView makeLabel(String text) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextColor(Color.parseColor("#90A4AE"));
+        tv.setTextSize(11);
+        tv.setTypeface(null, Typeface.BOLD);
+        return tv;
+    }
+
+    private TextView makeBigValue(String text) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextColor(Color.WHITE);
+        tv.setTextSize(24);
+        tv.setTypeface(null, Typeface.BOLD);
+        return tv;
+    }
+
+    private TextView makeMedValue(String text) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextColor(Color.WHITE);
+        tv.setTextSize(18);
+        tv.setTypeface(null, Typeface.BOLD);
+        return tv;
+    }
+
+    private TextView makeSubText(String text) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextColor(Color.parseColor("#B0BEC5"));
+        tv.setTextSize(11);
+        return tv;
+    }
+
+    private TextView makeIconButton(String symbol, String bgHex) {
+        TextView btn = new TextView(this);
+        btn.setText(symbol);
+        btn.setTextColor(Color.WHITE);
+        btn.setTextSize(20);
+        btn.setGravity(Gravity.CENTER);
+        btn.setTypeface(null, Typeface.BOLD);
+
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.parseColor(bgHex));
+        bg.setCornerRadius(14);
+        btn.setBackground(bg);
+
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(44), dp(44));
+        lp.leftMargin = 8;
+        btn.setLayoutParams(lp);
+        return btn;
+    }
+
+    private int dp(int value) {
+        float density = getResources().getDisplayMetrics().density;
+        return Math.round(value * density);
+    }
+
+    private void resetSession() {
+        activeSeconds = 0;
+        totalKj = 0.0;
+        distanceKm = 0.0;
+        speedKmh = 0.0;
+        sumRpm = 0;
+        sumWatts = 0;
+        sumRes = 0;
+        maxRpm = 0;
+        maxWatts = 0;
+        maxRes = 0;
+        updateHudText();
+        showToast("Session reset");
+    }
+
+    private void goHome() {
+        Intent home = new Intent(Intent.ACTION_MAIN);
+        home.addCategory(Intent.CATEGORY_HOME);
+        home.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        startActivity(home);
+    }
+
+    private void toggleCollapse() {
+        collapsed = !collapsed;
+        metricsContainer.setVisibility(collapsed ? View.GONE : View.VISIBLE);
+        btnCollapse.setText(collapsed ? "▲" : "▼");
+        wmParams.gravity = collapsed
+                ? (Gravity.BOTTOM | Gravity.END)
+                : (Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        wmParams.x = collapsed ? 16 : 0;
+        wm.updateViewLayout(rootBar, wmParams);
+    }
+
+    private int getHrZoneColor(int hrPct) {
+        if (hrPct < 60) return Color.parseColor("#9E9E9E"); // Zone 1 - Gray
+        if (hrPct < 70) return Color.parseColor("#42A5F5"); // Zone 2 - Blue
+        if (hrPct < 80) return Color.parseColor("#66BB6A"); // Zone 3 - Green
+        if (hrPct < 90) return Color.parseColor("#FFCA28"); // Zone 4 - Amber
+        return Color.parseColor("#EF5350");                 // Zone 5 - Red
     }
 
     private void updateHudText() {
         uiHandler.post(() -> {
-            if (hudView == null) return;
-            String hrStr = (bpm > 0) ? (bpm + " BPM") : "-- BPM";
-            if (!usbConnected) {
-                hudView.setText("USB WAIT  |  " + hrStr);
+            if (rootBar == null) return;
+
+            // Heart Rate Header & Values
+            tvHrLabel.setText(hrDeviceName.isEmpty() ? "HEART RATE" : ("HR: " + hrDeviceName));
+            if (bpm > 0) {
+                int hrPct = Math.min(100, (int) Math.round((bpm * 100.0) / MAX_HR));
+                tvHrVal.setText(String.valueOf(bpm));
+                tvHrPct.setText(String.format(Locale.US, " %d%%", hrPct));
+                hrZoneBar.setBackgroundColor(getHrZoneColor(hrPct));
             } else {
-                hudView.setText(String.format("%d W  |  %d RPM  |  %d%%  |  %s", watts, rpm, resPct, hrStr));
+                tvHrVal.setText("--");
+                tvHrPct.setText(" 0%");
+                hrZoneBar.setBackgroundColor(Color.parseColor("#9E9E9E"));
+            }
+
+            // Timer / Calories / Distance
+            int mins = activeSeconds / 60;
+            int secs = activeSeconds % 60;
+            tvTimeVal.setText(String.format(Locale.US, "%02d:%02d", mins, secs));
+            tvCalVal.setText(String.format(Locale.US, "%d kcal", (int) Math.round(totalKj)));
+            tvDistVal.setText(String.format(Locale.US, "%.1f km", distanceKm));
+
+            // Averages
+            int medRpm = (activeSeconds > 0) ? (int) (sumRpm / activeSeconds) : 0;
+            int medWatts = (activeSeconds > 0) ? (int) (sumWatts / activeSeconds) : 0;
+            int medRes = (activeSeconds > 0) ? (int) (sumRes / activeSeconds) : 0;
+
+            if (!usbConnected) {
+                tvRpmVal.setText("USB");
+                tvWattsVal.setText("WAIT");
+                tvResVal.setText("--");
+            } else {
+                tvRpmVal.setText(String.valueOf(rpm));
+                tvSpeedVal.setText(String.format(Locale.US, "%.0f km/h", speedKmh));
+                tvRpmSub.setText(String.format(Locale.US, "MED %d | MAX %d", medRpm, maxRpm));
+
+                tvWattsVal.setText(String.format(Locale.US, "%d W", watts));
+                tvKjVal.setText(String.format(Locale.US, "%.0f kJ", totalKj));
+                tvWattsSub.setText(String.format(Locale.US, "MED %d | MAX %d", medWatts, maxWatts));
+
+                tvResVal.setText(String.format(Locale.US, "%d%%", resPct));
+                tvResSub.setText(String.format(Locale.US, "MED %d | MAX %d", medRes, maxRes));
             }
         });
+    }
+
+    private void showToast(String msg) {
+        uiHandler.post(() -> Toast.makeText(HudService.this, msg, Toast.LENGTH_SHORT).show());
     }
 
     private void initUsb() {
@@ -278,20 +574,59 @@ public class HudService extends Service {
             bleScanner = adapter.getBluetoothLeScanner();
             if (bleScanner == null) return;
 
-            ScanFilter filter = new ScanFilter.Builder().setServiceUuid(new ParcelUuid(HR_SERVICE)).build();
-            ScanSettings settings = new ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build();
-            bleScanner.startScan(Collections.singletonList(filter), settings, scanCallback);
+            bleConnecting = false;
+            ScanSettings settings = new ScanSettings.Builder()
+                    .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+                    .build();
+            bleScanner.startScan(null, settings, scanCallback);
         } catch (SecurityException ignored) {}
+    }
+
+    private boolean isLikelyHeartRateDevice(ScanResult result) {
+        ScanRecord record = result.getScanRecord();
+        if (record != null) {
+            List<ParcelUuid> uuids = record.getServiceUuids();
+            if (uuids != null) {
+                for (ParcelUuid u : uuids) {
+                    if (HR_SERVICE.equals(u.getUuid())) return true;
+                }
+            }
+        }
+        String name = null;
+        try {
+            name = result.getDevice().getName();
+        } catch (SecurityException ignored) {}
+        if (name == null && record != null) name = record.getDeviceName();
+        if (name == null) return false;
+
+        String lower = name.toLowerCase(Locale.US);
+        for (String kw : HR_NAME_KEYWORDS) {
+            if (lower.contains(kw)) return true;
+        }
+        return false;
     }
 
     private final ScanCallback scanCallback = new ScanCallback() {
         @Override
         public void onScanResult(int callbackType, ScanResult result) {
+            if (bleConnecting || !isLikelyHeartRateDevice(result)) return;
             try {
+                bleConnecting = true;
                 if (bleScanner != null) bleScanner.stopScan(this);
                 BluetoothDevice device = result.getDevice();
+                String rawName = device.getName();
+                if (rawName != null && !rawName.trim().isEmpty()) {
+                    String trimmed = rawName.trim();
+                    hrDeviceName = trimmed.length() > 8 ? trimmed.substring(0, 8) : trimmed;
+                } else {
+                    hrDeviceName = "BLE HR";
+                }
+                showToast("Connecting HR: " + (rawName != null ? rawName : device.getAddress()));
+                updateHudText();
                 bluetoothGatt = device.connectGatt(HudService.this, true, gattCallback);
-            } catch (SecurityException ignored) {}
+            } catch (SecurityException ignored) {
+                bleConnecting = false;
+            }
         }
     };
 
@@ -303,6 +638,8 @@ public class HudService extends Service {
                     gatt.discoverServices();
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                     bpm = 0;
+                    hrDeviceName = "";
+                    bleConnecting = false;
                     updateHudText();
                 }
             } catch (SecurityException ignored) {}
@@ -312,7 +649,14 @@ public class HudService extends Service {
         public void onServicesDiscovered(BluetoothGatt gatt, int status) {
             try {
                 BluetoothGattService svc = gatt.getService(HR_SERVICE);
-                if (svc == null) return;
+                if (svc == null) {
+                    hrDeviceName = "";
+                    updateHudText();
+                    gatt.close();
+                    bluetoothGatt = null;
+                    initBleHeartRate();
+                    return;
+                }
                 BluetoothGattCharacteristic ch = svc.getCharacteristic(HR_CHAR);
                 if (ch == null) return;
                 gatt.setCharacteristicNotification(ch, true);
@@ -337,11 +681,12 @@ public class HudService extends Service {
     @Override
     public void onDestroy() {
         running = false;
+        uiHandler.removeCallbacks(sessionTicker);
         try { unregisterReceiver(usbReceiver); } catch (Exception ignored) {}
         try { if (serialPort != null) serialPort.close(); } catch (Exception ignored) {}
         try { if (bleScanner != null) bleScanner.stopScan(scanCallback); } catch (Exception ignored) {}
         try { if (bluetoothGatt != null) bluetoothGatt.close(); } catch (Exception ignored) {}
-        if (wm != null && hudView != null) wm.removeView(hudView);
+        if (wm != null && rootBar != null) wm.removeView(rootBar);
         super.onDestroy();
     }
 
